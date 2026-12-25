@@ -484,7 +484,10 @@ class GeminiBatchOCR:
                     eta_seconds=eta,
                     last_event=event_msg,
                 )
-            progress_cb(snap)
+            try:
+                progress_cb(snap)
+            except Exception as cb_exc:
+                logger.warning("Progress callback error ignored: %s", cb_exc)
 
         emit_progress(
             f"Loaded {skipped_cached} cached page(s); {len(pending)} page(s) queued for OCR."

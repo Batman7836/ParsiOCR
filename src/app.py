@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import queue
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -248,27 +250,57 @@ def main() -> None:
 
         def run_with_live_ui(run_config: DigitizerConfig) -> None:
             logs: list[str] = []
+            status_queue: queue.Queue[tuple[str, PipelineStatus]] = queue.Queue()
+            outcome: dict[str, object] = {}
 
             def on_status(s: PipelineStatus) -> None:
-                frac = (s.completed_pages / max(1, s.total_pages)) if s.total_pages else 0.0
-                progress_bar.progress(min(1.0, max(0.0, frac)))
-                metric_pages.metric("Completed Pages", f"{s.completed_pages} / {s.total_pages}")
-                metric_batches.metric("Active Batches", str(s.active_batches))
-                metric_eta.metric("ETA", _format_eta(s.eta_seconds))
-                metric_figs.metric("Extracted Figures", str(s.extracted_figures))
-                metric_errors.metric("Errors", str(s.failed_pages))
-                status_box.info(f"**[{s.stage.upper()}]** {s.message}")
-                timestamp = time.strftime("%H:%M:%S")
-                logs.append(f"[{timestamp}] [{s.stage}] {s.message}")
-                log_box.code("\n".join(logs[-15:]), language="text")
+                # Thread-safe: worker threads only enqueue status snapshots; never call st.* here.
+                status_queue.put((time.strftime("%H:%M:%S"), s))
 
-            with st.spinner("Running ParsiOCR pipeline..."):
-                result = run_digitization_pipeline(
-                    config=run_config,
-                    status_cb=on_status,
-                    show_source_page_markers=show_page_markers,
-                )
+            def worker() -> None:
+                try:
+                    outcome["result"] = run_digitization_pipeline(
+                        config=run_config,
+                        status_cb=on_status,
+                        show_source_page_markers=show_page_markers,
+                    )
+                except Exception as exc:
+                    outcome["error"] = exc
 
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+
+            while thread.is_alive() or not status_queue.empty():
+                latest_item: tuple[str, PipelineStatus] | None = None
+                while True:
+                    try:
+                        ts, s = status_queue.get_nowait()
+                        logs.append(f"[{ts}] [{s.stage}] {s.message}")
+                        latest_item = (ts, s)
+                    except queue.Empty:
+                        break
+                if latest_item is not None:
+                    ts, s = latest_item
+                    # Render metrics once per poll cycle using the latest snapshot
+                    frac = (s.completed_pages / max(1, s.total_pages)) if s.total_pages else 0.0
+                    progress_bar.progress(min(1.0, max(0.0, frac)))
+                    metric_pages.metric("Completed Pages", f"{s.completed_pages} / {s.total_pages}")
+                    metric_batches.metric("Active Batches", str(s.active_batches))
+                    metric_eta.metric("ETA", _format_eta(s.eta_seconds))
+                    metric_figs.metric("Extracted Figures", str(s.extracted_figures))
+                    metric_errors.metric("Errors", str(s.failed_pages))
+                    status_box.info(f"**[{s.stage.upper()}]** {s.message}")
+                    log_box.code("\n".join(logs[-15:]), language="text")
+                time.sleep(0.15)
+
+            thread.join()
+
+            if "error" in outcome:
+                err = outcome["error"]
+                assert isinstance(err, Exception)
+                raise err
+
+            result = outcome["result"]
             progress_bar.progress(1.0)
             st.success(
                 f"Done! Processed {len(result.processed_pages)} page(s), "
@@ -285,7 +317,9 @@ def main() -> None:
                 try:
                     run_with_live_ui(config)
                 except Exception as exc:
-                    st.error(f"Pipeline failed: {exc}")
+                    st.error(f"Pipeline failed ({type(exc).__name__}): {exc}")
+                    with st.expander("Traceback Details"):
+                        st.exception(exc)
 
         if retry_clicked:
             if not config.api_key:
@@ -308,7 +342,9 @@ def main() -> None:
                 try:
                     run_with_live_ui(retry_cfg)
                 except Exception as exc:
-                    st.error(f"Retry failed: {exc}")
+                    st.error(f"Retry failed ({type(exc).__name__}): {exc}")
+                    with st.expander("Traceback Details"):
+                        st.exception(exc)
 
         if rebuild_clicked:
             try:
