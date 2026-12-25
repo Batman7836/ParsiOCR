@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets
+.env
+
+# Generated digitization outputs & temporary uploads
+output/
+input_pdfs/
+dry_run_output/
+
+# Large local font binaries (keep README.txt tracked)
+assets/fonts/*.ttf
+assets/fonts/*.otf
+assets/fonts/*.woff2
